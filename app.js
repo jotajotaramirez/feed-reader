@@ -58,6 +58,8 @@ let preparedVideo = null;
 let videoController = null;
 let videoSharing = false;
 let videoGeneration = 0;
+let videoLookupController = null;
+let frameReportedVideos = false;
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 const SESSION_KEY = 'welele_session';
 
@@ -111,6 +113,7 @@ function setMenuOpen(open, restoreFocus = false) {
 }
 
 function showStartScreen() {
+    cancelPostVideoLookup();
     resetVideoSharing();
     frameLoading = false;
     setNavigationLoading(null);
@@ -254,16 +257,16 @@ function supportedVideoSource(source) {
     }
 }
 
-window.addEventListener('message', event => {
-    if (event.origin !== FULL_PAGE_RELAY_ORIGIN || event.source !== iframe.contentWindow ||
-        !event.data || event.data.type !== 'welele-video-sources') return;
-    if (event.data.postId !== currentPostId()) {
-        resetVideoSharing();
-        return;
-    }
-    const candidates = Array.isArray(event.data.videos) ? event.data.videos.slice(0, 10) : [];
+// The official embed lookup works even when the original post is loaded directly.
+function cancelPostVideoLookup() {
+    if (videoLookupController) videoLookupController.abort();
+    videoLookupController = null;
+    frameReportedVideos = false;
+}
+
+function applyVideoSources(candidates, hasVideo = false) {
     const seen = new Set();
-    const videos = candidates.map(supportedVideoSource).filter(video => {
+    const videos = (Array.isArray(candidates) ? candidates.slice(0, 10) : []).map(supportedVideoSource).filter(video => {
         if (!video || seen.has(video.url)) return false;
         seen.add(video.url);
         return true;
@@ -274,7 +277,7 @@ window.addEventListener('message', event => {
         shareVideoSelect.innerHTML = videos.map((video, index) =>
             `<option value="${index}">Vídeo ${index + 1}</option>`).join('');
     }
-    if (!videoSources.length && event.data.hasVideo) {
+    if (!videoSources.length && hasVideo) {
         setShareVideoStatus('Este vídeo no se puede compartir directamente desde el lector.');
     } else if (videoSources.length && !supportsVideoSharing()) {
         setShareVideoStatus('Este navegador no permite compartir archivos directamente.');
@@ -282,6 +285,43 @@ window.addEventListener('message', event => {
         setShareVideoStatus('');
     }
     updateVideoShareUI();
+}
+
+async function lookupPostVideos() {
+    cancelPostVideoLookup();
+    const postId = currentPostId();
+    if (!postId) return;
+    const controller = new AbortController();
+    videoLookupController = controller;
+    try {
+        const endpoint = FULL_PAGE_RELAY_ORIGIN + '/post-videos?id=' + encodeURIComponent(postId);
+        const response = await fetch(endpoint, {signal:controller.signal, credentials:'omit'});
+        if (!response.ok) throw new Error('POST_VIDEO_LOOKUP_FAILED');
+        const data = await response.json();
+        if (videoLookupController !== controller || currentPostId() !== postId ||
+            data.postId !== postId || frameReportedVideos) return;
+        if (Array.isArray(data.videos) && data.videos.length) applyVideoSources(data.videos);
+    } catch (error) {
+        if (error.name !== 'AbortError' && videoLookupController === controller &&
+            !frameReportedVideos && !videoSources.length) {
+            setShareVideoStatus('No se pudieron comprobar los vídeos de esta entrada. Puedes reintentar la carga.');
+        }
+    } finally {
+        if (videoLookupController === controller) videoLookupController = null;
+    }
+}
+
+window.addEventListener('message', event => {
+    if (event.origin !== FULL_PAGE_RELAY_ORIGIN || event.source !== iframe.contentWindow ||
+        !event.data || event.data.type !== 'welele-video-sources' ||
+        event.data.postId !== currentPostId()) return;
+    const candidates = Array.isArray(event.data.videos) ? event.data.videos : [];
+    if (candidates.some(supportedVideoSource)) {
+        frameReportedVideos = true;
+        applyVideoSources(candidates, event.data.hasVideo);
+    } else if (!videoSources.length) {
+        applyVideoSources(candidates, event.data.hasVideo);
+    }
 });
 
 function videoFileType(video, blob) {
@@ -396,6 +436,7 @@ function loadEntry(index, { markRead = true, navigationButton = null } = {}) {
         frameLoading = true;
         setNavigationLoading(navigationButton);
         iframe.src = frameUrl;
+        lookupPostVideos();
     } else {
         setNavigationLoading(frameLoading ? navigationButton : null);
     }
@@ -490,6 +531,7 @@ async function init() {
 }
 
 function showEmptyFeed() {
+    cancelPostVideoLookup();
     resetVideoSharing();
     frameLoading = false;
     setNavigationLoading(null);
@@ -538,6 +580,7 @@ retryEntry.addEventListener('click', () => {
     resetEntryFrame();
     frameLoading = true;
     iframe.src = getEntryFrameUrl(feedEntries[currentIndex]);
+    lookupPostVideos();
 });
 
 btnPrev.addEventListener('click', () => {
